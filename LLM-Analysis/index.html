@@ -46,6 +46,7 @@
         <label class="chk"><input type="checkbox" id="ops-share" checked> 显示 roofline 占比</label>
         <span class="hint">点任一算子看代码位置与公式</span>
       </div>
+      <p class="note" style="margin:0 0 10px">DeepSeek-V4.1-Flash · 40 层 · hidden 5120 · MLA（kv_lora 512 + rope 64）· 384 routed experts / 6 active + 1 shared · DSA index_topk 512 · sliding window 128 · DSpark MTP 3 层 × block 5。所有 shape 用展平 <span class="mono">[T,H]</span> 表示，<span class="mono">T=ΣSᵢ</span>。</p>
       <div class="ops-wrap">
         <svg id="ops-svg" viewBox="0 0 1600 900" role="img" aria-label="DeepSeek-V4.1 在 Ascend 上的算子数据流"></svg>
       </div>
