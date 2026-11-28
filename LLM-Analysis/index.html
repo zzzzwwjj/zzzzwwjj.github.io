@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vLLM-Ascend · DeepSeek-V4.1 推理分析</title>
+<meta name="description" content="vLLM-Ascend 上 DeepSeek-V4.1 的算子框图、KV cache、显存、P/D 仿真与卡型对比。数据以源码为准，性能为 roofline 估算。">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="site-head">
+    <div class="brand">
+      <h1>vLLM-Ascend · DeepSeek-V4.1 推理分析</h1>
+      <p class="sub">算子框图 / KV cache / 显存 / P-D 仿真 / 卡型对比 / 整层流水 · 数据口径：<span class="tag tag-code">源码</span><span class="tag tag-est">roofline 估算</span></p>
+    </div>
+    <div class="head-meta">
+      <span id="meta-commit" class="mono"></span>
+      <a class="gh" href="https://github.com/vllm-project/vllm-ascend" target="_blank" rel="noopener">vllm-ascend ↗</a>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="页面">
+    <button role="tab" id="tab-ops" aria-controls="page-ops" aria-selected="true" data-page="ops"><b>1</b> 算子框图</button>
+    <button role="tab" id="tab-kv" aria-controls="page-kv" aria-selected="false" data-page="kv"><b>2</b> KV cache 分组</button>
+    <button role="tab" id="tab-mem" aria-controls="page-mem" aria-selected="false" data-page="mem"><b>3</b> 显存计算器</button>
+    <button role="tab" id="tab-pd" aria-controls="page-pd" aria-selected="false" data-page="pd"><b>4</b> 纯 P / 纯 D 仿真</button>
+    <button role="tab" id="tab-cards" aria-controls="page-cards" aria-selected="false" data-page="cards"><b>5</b> 卡型对比</button>
+    <button role="tab" id="tab-pipe" aria-controls="page-pipe" aria-selected="false" data-page="pipe"><b>6</b> 整层流水</button>
+    <button role="tab" id="tab-src" aria-controls="page-src" aria-selected="false" data-page="src"><b>7</b> 来源</button>
+  </nav>
+
+  <main class="stage">
+    <!-- 1 算子框图 -->
+    <section class="tabpane" id="page-ops" role="tabpanel" aria-labelledby="tab-ops">
+      <div class="toolbar">
+        <div class="seg" role="group" aria-label="阶段">
+          <button data-phase="decode" class="on">Decode · MTP</button>
+          <button data-phase="prefill">Prefill · chunked</button>
+        </div>
+        <div class="seg" role="group" aria-label="视图">
+          <button data-view="flow" class="on">Tensor 数据流</button>
+          <button data-view="overview">执行总览</button>
+        </div>
+        <label class="chk"><input type="checkbox" id="ops-shapes" checked> 显示 shape</label>
+        <label class="chk"><input type="checkbox" id="ops-share" checked> 显示 roofline 占比</label>
+        <span class="hint">点任一算子看代码位置与公式</span>
+      </div>
+      <div class="ops-wrap">
+        <svg id="ops-svg" viewBox="0 0 1600 900" role="img" aria-label="DeepSeek-V4.1 在 Ascend 上的算子数据流"></svg>
+      </div>
+      <aside class="detail" id="ops-detail" aria-live="polite">
+        <div class="detail-empty">点选框图里的算子，查看调用、shape、公式与源码位置。</div>
+      </aside>
+    </section>
+
+    <!-- 2 KV cache -->
+    <section class="tabpane" id="page-kv" role="tabpanel" aria-labelledby="tab-kv" hidden>
+      <div class="toolbar">
+        <label class="chk">每卡 HBM <input id="kv-hbm" type="number" value="64" min="8" step="8"> GiB</label>
+        <label class="chk">KV 精度
+          <select id="kv-dtype"><option value="bf16">BF16</option><option value="int8">INT8</option><option value="fp8">FP8</option></select>
+        </label>
+        <label class="chk">TP <input id="kv-tp" type="number" value="8" min="1" step="1"></label>
+        <span class="hint">block_size 与张量布局以源码为准；显存只算 KV，不含权重</span>
+      </div>
+      <div id="kv-body" class="cards"></div>
+      <div class="panel" id="kv-formula"></div>
+    </section>
+
+    <!-- 3 显存 -->
+    <section class="tabpane" id="page-mem" role="tabpanel" aria-labelledby="tab-mem" hidden>
+      <form class="toolbar" id="mem-form" onsubmit="return false">
+        <label class="chk">每卡 HBM <input id="mem-hbm" type="number" value="64" min="8" step="8"> GiB</label>
+        <label class="chk">DP <input id="mem-dp" type="number" value="2" min="1" step="1"></label>
+        <label class="chk">TP <input id="mem-tp" type="number" value="8" min="1" step="1"></label>
+        <label class="chk">EP <input id="mem-ep" type="number" value="16" min="1" step="1"></label>
+        <label class="chk">权重精度
+          <select id="mem-quant"><option value="w8a8">W8A8 · INT8</option><option value="w4a8">W4A8</option><option value="mxfp8">MXFP8</option><option value="bf16">BF16</option></select>
+        </label>
+        <label class="chk">利用率 % <input id="mem-util" type="number" value="85" min="50" max="100" step="1"></label>
+        <label class="chk">运行时预留 GiB <input id="mem-reserve" type="number" value="4" min="0" step="1"></label>
+      </form>
+      <div class="grid3" id="mem-cards"></div>
+      <div class="panel"><h3>单卡显存去向</h3><div id="mem-bar" class="bar"></div><div id="mem-legend" class="legend"></div><p id="mem-note" class="note"></p></div>
+      <div class="panel"><h3>权重拆分</h3><div id="mem-rows"></div></div>
+    </section>
+
+    <!-- 4 P/D 仿真 -->
+    <section class="tabpane" id="page-pd" role="tabpanel" aria-labelledby="tab-pd" hidden>
+      <form class="toolbar" id="pd-form" onsubmit="return false">
+        <label class="chk">输入 tokens <input id="pd-in" type="number" value="16384" min="1" step="1"></label>
+        <label class="chk">输出 tokens <input id="pd-out" type="number" value="1024" min="1" step="1"></label>
+        <label class="chk">TTFT 上限 s <input id="pd-ttft" type="number" value="2" min="0.01" step="0.01"></label>
+        <label class="chk">TPOT 上限 ms <input id="pd-tpot" type="number" value="20" min="1" step="1"></label>
+        <label class="chk">P 卡数 <input id="pd-p" type="number" value="8" min="1" step="1"></label>
+        <label class="chk">D 卡数 <input id="pd-d" type="number" value="8" min="1" step="1"></label>
+      </form>
+      <div class="grid3" id="pd-cards"></div>
+      <div class="panel"><h3>吞吐—时延曲线</h3><svg id="pd-chart" viewBox="0 0 1600 520" aria-label="QPS 与 TPOT 关系"></svg></div>
+      <p class="note" id="pd-note"></p>
+    </section>
+
+    <!-- 5 卡型对比 -->
+    <section class="tabpane" id="page-cards" role="tabpanel" aria-labelledby="tab-cards" hidden>
+      <div class="toolbar"><label class="chk">Batch <input id="cards-bs" type="number" value="32" min="1" step="1"></label>
+        <label class="chk">上下文 tokens <input id="cards-ctx" type="number" value="32768" min="512" step="512"></label>
+        <span class="hint">单卡、权重放得下的前提下的 roofline decode 单步时延</span></div>
+      <div id="cards-body"></div>
+    </section>
+
+    <!-- 6 整层流水 -->
+    <section class="tabpane" id="page-pipe" role="tabpanel" aria-labelledby="tab-pipe" hidden>
+      <div class="toolbar">
+        <label class="chk">阶段
+          <select id="pipe-phase"><option value="decode">Decode</option><option value="prefill">Prefill</option></select>
+        </label>
+        <label class="chk">TP <input id="pipe-tp" type="number" value="8" min="1" step="1"></label>
+        <label class="chk">EP <input id="pipe-ep" type="number" value="16" min="1" step="1"></label>
+        <span class="hint">按 roofline 把每层算子摊到时间轴，通信按单次 allreduce/dispatch 估算</span>
+      </div>
+      <div class="panel"><svg id="pipe-svg" viewBox="0 0 1600 760" aria-label="整层流水时间轴"></svg></div>
+      <div id="pipe-table"></div>
+    </section>
+
+    <!-- 7 来源 -->
+    <section class="tabpane" id="page-src" role="tabpanel" aria-labelledby="tab-src" hidden>
+      <div class="panel">
+        <h2>数据与依据</h2>
+        <p class="note">页面里的算子名、shape、KV cache 分组、block_size 全部来自 <a href="https://github.com/vllm-project/vllm-ascend" target="_blank" rel="noopener">vllm-project/vllm-ascend</a> 的源码与设计文档；耗时与吞吐是按公开硬件参数做的 roofline 估算，<b>不是 NPU 实测</b>。每处都标了来源。</p>
+      </div>
+      <div class="twocol">
+        <div class="panel"><h3>源码锚点</h3><div id="src-code"></div></div>
+        <div class="panel"><h3>参考会话</h3><p class="note">下面这些是制作同类页面时参考的公开会话（Codex 共享线程）。本页不是它们的复制，只借鉴了结构与方法。</p><div id="src-sessions"></div></div>
+      </div>
+      <div class="panel"><h3>口径说明</h3><ul class="note">
+        <li>roofline 假设：单卡算力/带宽按公开规格，效率系数在脚本里可调；通信时延按 HCCL 经验值。</li>
+        <li>shape 用展平后的 <span class="mono">[T,H]</span> 表示，<span class="mono">T=ΣSᵢ</span>；等长 batch 时才等于 <span class="mono">B×S</span>。</li>
+        <li>KV cache 按 <span class="mono">block_size</span> 对齐，包含 padding；不代表真实可接入 token 数。</li>
+      </ul></div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>zzzzwwjj · 2026</span>
+    <span class="mono" id="foot-build"></span>
+  </footer>
+</div>
+<script src="assets/data.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
