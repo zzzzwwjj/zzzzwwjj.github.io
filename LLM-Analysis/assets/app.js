@@ -14,7 +14,7 @@
 
   /* ---------------- tabs ---------------- */
   const pages = $$('.tabs button');
-  const panels = $$('.stage > section.page');
+  const panels = $$('.stage > section.tabpane');
   function showTab(name) {
     pages.forEach((b) => b.setAttribute('aria-selected', String(b.dataset.page === name)));
     panels.forEach((p) => (p.hidden = p.id !== 'page-' + name));
@@ -77,15 +77,11 @@
   }
 
   function kvBytesPerToken(dtypeKey) {
+    // 官方文档口径：V4.1 全局 KV 足迹 890 B/token（A5 打包、含压缩与跨层共享）。
+    // 这里按 dtype 粗略缩放（BF16=1x，INT8/FP8=0.5x），逐张量细节见 KV cache 页签。
     const q = QUANT[dtypeKey] || QUANT.bf16;
-    const cfg = M;
-    // MLA: 每 token 缓存 k_pe + c_kv(latent)，按 vllm-ascend 的 MLA cache 口径
-    // MLA 的 latent（num_kv_heads=1）不做 TP 切分，每卡一份；另加 indexer.k_cache（128 维 INT8）与 SWA 窗口
-    const mla = (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * q.w;
-    // → 512 + 64 = 576 元素/token/层
-    const indexer = 128 * 1 + (cfg.index_head_dim ? 2 : 0);
-    const swa = (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * q.w; // sliding window 内额外一份
-    return (mla + indexer) * cfg.num_hidden_layers + swa;
+    const base = (D.kv && D.kv.docBytesPerToken) || 890;
+    return base * (q.w / 2);
   }
 
   function decodeStepMs(dev, ctx, bs, quantKey, tp, ep) {
@@ -238,40 +234,34 @@
   function renderKV() {
     const hbm = +$('#kv-hbm').value || 64;
     const dtype = $('#kv-dtype').value;
-    const tp = Math.max(1, +$('#kv-tp').value || 1);
-    const q = QUANT[dtype] || QUANT.bf16;
-    const cfg = M;
-    const blk = (D.kv && D.kv.block_size) || 128;
+    const blk = (D.kv && D.kv.block_size) || 32;
     const rows = (D.kv && D.kv.tensors) || [];
+    const BPT = { bf16: 2, fp16: 2, fp32: 4, int8: 1, uint8: 1 };
     const body = $('#kv-body');
-    const groups = {};
-    rows.forEach((r) => {
-      (groups[r.group] = groups[r.group] || []).push(r);
-    });
-    body.innerHTML = Object.entries(groups).map(([gname, list]) => {
-      const items = list.map((t) => {
-        // per-token bytes: 以元素数 × 精度
-        const elems = t.elems_per_token != null ? t.elems_per_token : null;
-        const bpt = elems != null ? elems * q.w : null;
-        const perBlock = bpt != null ? bpt * blk : null;
-        return `<div class="tensor"><span>${esc(t.tensor)} <small>${esc(t.dtype || '')}</small></span>
-          <span>${bpt != null ? gi(bpt / 1024) + ' KB/token' : '—'}${perBlock != null ? ' · ' + gi(perBlock / 1024) + ' KB/block' : ''}</span></div>`;
-      }).join('');
-      return `<div class="kvgroup"><h4>${esc(gname)} <span class="pill">${list.length} tensor</span></h4>${items}
-        <p class="note">${esc(list[0].note || '')}</p></div>`;
+    body.innerHTML = rows.map((t) => {
+      const w = BPT[(t.dtype || 'BF16').toLowerCase()] || 2;
+      const elems = t.elems_per_token || 0;
+      const perState = elems * w;
+      const perBlock = perState * blk;
+      const left = t.fixed ? `<span>${esc(t.fixed)}</span>`
+        : `<span>${gi(perState / 1024)} KB/state · ${gi(perBlock / 1024)} KB/block</span>`;
+      return `<div class="kvgroup"><h4>${esc(t.group)}</h4>
+        <div class="tensor"><span>${esc(t.tensor)} <small>${esc(t.dtype)}</small></span>${left}</div>
+        <p class="note">${esc(t.note || '')}</p></div>`;
     }).join('');
 
     const perTok = kvBytesPerToken(dtype);
-    const usable = Math.max(0, (hbm - (M.weight_gib_default || 0)) ) * 1024 ** 3 * 0.85;
+    const reserve = M.weight_gib_default || 20;
+    const usable = Math.max(0, hbm - reserve) * 1024 ** 3 * 0.9;
     const toks = perTok > 0 ? usable / perTok : 0;
-    $('#kv-formula').innerHTML = `<h3>口径</h3>
+    $('#kv-formula').innerHTML = `<h3>容量口径</h3>
       <div class="row"><span class="r-l">block_size</span><span class="r-r">${blk}</span></div>
-      <div class="row"><span class="r-l">每 token KV（全层，未切 TP）</span><span class="r-r">${gi(kvBytesPerToken(dtype) / 1024)} KB</span></div>
-      <div class="row"><span class="r-l">每 token KV（MLA 不切 TP，单卡一份）</span><span class="r-r">${gi(perTok / 1024)} KB</span></div>
-      <div class="row"><span class="r-l">单卡可放 token（扣权重后 * 0.85）</span><span class="r-r">${Math.round(toks).toLocaleString()}</span></div>
+      <div class="row"><span class="r-l">每 token KV 足迹</span><span class="r-r">${perTok} B</span></div>
+      <div class="row"><span class="r-l">单卡可放 token（HBM ${hbm} GiB − 权重 ${reserve} GiB，×0.9）</span><span class="r-r">${Math.round(toks).toLocaleString()}</span></div>
+      <p class="note">${esc((D.kv && D.kv.block_size_note) || '')}</p>
       <p class="note">${esc((D.kv && D.kv.note) || '')}</p>`;
   }
-  ['#kv-hbm', '#kv-dtype', '#kv-tp'].forEach((s) => $(s).addEventListener('input', renderKV));
+  ['#kv-hbm', '#kv-dtype', '#kv-tp'].forEach((sel) => $(sel).addEventListener('input', renderKV));
   renderKV();
 
   /* ---------------- 3. memory calculator ---------------- */
@@ -296,7 +286,7 @@
     $('#mem-cards').innerHTML = [
       card('单 rank 权重', gi(wGiB) + ' GiB', `${nf(wGiB * 1024, 0)} MB · ${q.name}`),
       card('可分配 KV', gi(kvGiB) + ' GiB', `${gi(kvGiB * 1024, 0)} MB`),
-      card('等效上下文', Math.round(tokens).toLocaleString() + ' tok', `按单请求占满；${Math.floor(tokens / ctx)} 路 × ${ctx / 1024}K`),
+      card('等效上下文', Math.round(tokens).toLocaleString() + ' tok', `KV 容量上限；${Math.floor(tokens / ctx)} 路 × ${ctx / 1024}K。实际并发还受算力/调度限制`),
     ].join('');
 
     const parts = [
@@ -426,9 +416,10 @@
       return { d, r, fits };
     });
     const max = Math.max(...rows.map((x) => x.r.total));
-    $('#cards-body').innerHTML = `<div class="panel"><table><thead><tr><th>设备</th><th>HBM</th><th>带宽</th><th>BF16</th><th>算力时间</th><th>访存时间</th><th>通信</th><th>单步合计</th><th>相对</th><th>权重放得下</th></tr></thead><tbody>` +
+    $('#cards-body').innerHTML = `<div class="panel"><table><thead><tr><th>设备</th><th>HBM</th><th>带宽</th><th>BF16</th><th>可信度</th><th>算力时间</th><th>访存时间</th><th>通信</th><th>单步合计</th><th>相对</th><th>权重放得下</th></tr></thead><tbody>` +
       rows.map(({ d, r, fits }) => `<tr><td><b>${esc(d.name)}</b><br><small style="color:var(--dim)">${esc(d.note || '')}</small></td>
         <td class="mono">${d.hbm_gb} GiB</td><td class="mono">${d.bw_tbps} TB/s</td><td class="mono">${d.bf16_tflops} TF</td>
+        <td><span class="pill" title="${esc(d.note || '')}">${d.confidence === 'public_spec' ? '公开规格·未核实' : '待核实'}</span></td>
         <td class="mono">${r.tComp.toFixed(2)} ms</td><td class="mono">${r.tMem.toFixed(2)} ms</td><td class="mono">${r.tComm.toFixed(2)} ms</td>
         <td class="mono" style="color:var(--cyan)">${r.total.toFixed(2)} ms</td>
         <td><div style="height:8px;background:#122636;border-radius:4px"><div style="height:8px;width:${(r.total / max) * 100}%;background:linear-gradient(90deg,#36d8d2,#58aaff);border-radius:4px"></div></div></td>
