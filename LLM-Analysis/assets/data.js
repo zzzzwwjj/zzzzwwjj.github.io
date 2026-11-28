@@ -87,12 +87,12 @@ window.DATA = (function () {
 
   const decode = {
     lanes: [
-      { x: 30, y: 70, w: 1540, h: 210, title: '① Attention · MLA + DSA（每层）', sub: 'hidden 5120 · 64 heads · head_dim 512 · rope 64 · index_topk 512' },
+      { x: 30, y: 70, w: 1540, h: 210, title: '① 输入 + Attention · MLA + DSA（每层第一段）', sub: 'hidden 5120 · 64 heads · head_dim 512 · rope 64 · index_topk 512' },
       { x: 30, y: 340, w: 1540, h: 240, title: '② MoE · 384 routed / 6 active + 1 shared', sub: 'EP16 分片 · dispatch/combine AllToAll · GMM + SwiGLU' },
       { x: 30, y: 640, w: 1540, h: 230, title: '③ 残差 / 通信 / 输出', sub: 'HC post · TP AllReduce · lm_head · DSpark MTP · ACL Graph 回放' },
     ],
     nodes: [
-      N('embed', 'embed_tokens', 'VocabParallel', 40, 130, 130, 56, 'cache', { p: (cfg.vocab_size * H) / TP, b: H * 2, call: 'VocabParallelEmbedding.forward', src: 'models/deepseek_v41/model.py:1177', note: '词表按 TP 切分；engram 层（1、14）还会额外查 Engram 大表。' }),
+      N('embed', 'embed_tokens', 'VocabParallel', 40, 130, 130, 56, 'cache', { p: (cfg.vocab_size * H) / TP, b: H * 2, call: 'VocabParallelEmbedding.forward', src: 'models/deepseek_v41/model.py:1177', note: '只在整次 forward 开头做一次，不是每层；词表按 TP 切分。engram 层（1、14）还会额外查 Engram 大表。' }),
       N('hc_pre', 'npu_hc_pre_v3', 'HC 混合', 190, 130, 120, 56, 'norm', { p: H * cfg.hc_mult, b: H * cfg.hc_mult * 2, call: 'torch.ops._C_ascend.npu_hc_pre_v3', src: 'models/deepseek_v41/model.py:1065', note: 'Hyper-Connection：先做 4 路混合，注意力后再 collapse，减少残差直连。' }),
       N('rms1', 'npu_rms_norm', 'input_layernorm', 330, 130, 110, 56, 'norm', { p: H, b: H * 2, call: 'RMSNorm (input_layernorm)', src: 'models/deepseek_v41/model.py:1116', note: 'eps 1e-20。' }),
       N('qa', 'q_a_proj', '→ q_lora 1280', 460, 130, 130, 56, 'attn', { shape: '[T,5120]→[T,1280]', p: qA / TP, b: 0, call: 'linear(q_a_proj)', src: 'models/deepseek_v41/model.py:454', note: 'MLA 的 low-rank Q 降维。' }),
