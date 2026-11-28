@@ -100,7 +100,9 @@ window.DATA = (function () {
       N('rope', 'npu_rotary_mul', 'YaRN rope', 755, 130, 115, 56, 'attn', { p: 0, b: H * 2, call: 'ComplexExpRotaryEmbedding', src: 'models/deepseek_v41/model.py:82', note: 'rope_scaling yarn factor 16，原始 64K。' }),
       N('indexer', 'lightning_indexer_v3', 'DSA top-k · quant', 880, 130, 160, 56, 'attn', { p: idx / TP, b: cfg.index_head_dim, call: 'torch.ops._C_ascend.npu_quant_lightning_indexer_v3', src: 'models/deepseek_v41/indexer.py', note: '32 head × 128 dim，先按 candidate block（8 token）粗筛 2048 块，再取 top-512 token。' }),
       N('sfa', 'npu_sparse_flash_mla', 'DSA 稀疏注意力', 1050, 130, 180, 56, 'attn', { b: 0, call: 'torch.ops._C_ascend.npu_sparse_flash_mla', src: 'attention/dsa_v41.py', note: '只对 top-512 稀疏 token + sliding window 128 做 MLA；KV 来自 long_kv_cache/indexer cache。' }),
-      N('oproj', 'o_proj', 'o_groups 8 → 1024', 1265, 130, 130, 56, 'attn', { shape: '[T,64,512]→[T,5120]', p: oP / TP, b: 0, call: 'o_proj / o_lora', src: 'models/deepseek_v41/model.py', note: '8 组各自投影到 1024，再拼回 5120。' }),
+      N('compressor', 'kv_compress_epilog', 'ratio 1/2 · C2 环池', 880, 214, 160, 44, 'cache', { p: 0, b: 512 * 4, call: 'compressor.forward → write long_kv', src: 'models/deepseek_v41/compressor.py', note: 'KV source 层把 latent 压缩后写 long_kv_cache；ratio=2 时先用 FP32 ring（32×2×512）配对再池化。' }),
+      N('invrope', 'inplace_partial_rotary_mul', '逆 RoPE', 1046, 214, 196, 44, 'attn', { p: 0, b: 64 * 2, call: 'torch.ops._C_ascend.inplace_partial_rotary_mul', src: 'models/deepseek_v41/model.py', note: 'MLA 输出只对 rope 部分做逆旋转，再进 o 投影。' }),
+      N('oproj', 'wo_a + wo_b', 'o_groups 8 → 1024', 1265, 130, 130, 56, 'attn', { shape: '[T,64,512]→[T,5120]', p: oP / TP, b: 0, call: 'o_proj / o_lora', src: 'models/deepseek_v41/model.py', note: '8 组各自投影到 1024，再拼回 5120。' }),
 
       N('gate', 'npu_moe_gating_top_k', 'sqrtsoftplus', 1400, 410, 150, 56, 'moe', { p: gate / EP, b: 0, call: 'torch_npu.npu_moe_gating_top_k', src: 'ops/fused_moe', note: '384 选 6，routed_scaling 1.5，norm_topk_prob。' }),
       N('dispatch', 'dispatch_v2', 'AllToAll · EP16', 1200, 410, 160, 56, 'comm', { p: 0, b: 0, call: 'torch_npu.npu_moe_distribute_dispatch_v2', src: 'ops/fused_moe/moe_comm_method.py', note: 'token 按 expert 发到各 EP rank；EP 越大单卡 expert 越少。' }),
@@ -119,7 +121,8 @@ window.DATA = (function () {
     ],
     wires: [
       ['embed', 'hc_pre'], ['hc_pre', 'rms1'], ['rms1', 'qa'], ['qa', 'qb'], ['qb', 'rope'],
-      ['rope', 'indexer'], ['indexer', 'sfa'], ['sfa', 'oproj'],
+      ['rope', 'indexer'], ['indexer', 'sfa'], ['rope', 'compressor'], ['compressor', 'sfa'],
+      ['sfa', 'invrope'], ['invrope', 'oproj'],
       ['oproj', 'gate', 'hot'], ['gate', 'dispatch'], ['dispatch', 'gmm1'], ['gmm1', 'swiglu'],
       ['swiglu', 'gmm2'], ['gmm2', 'combine'], ['combine', 'hc_post'],
       ['shared', 'hc_post'], ['hc_post', 'allreduce'], ['allreduce', 'next'], ['next', 'norm_out'],
@@ -139,6 +142,8 @@ window.DATA = (function () {
   prefill.nodes = prefill.nodes.map((n) => (n.id === 'lmhead' ? Object.assign({}, n, { x: 900 }) : n));
   prefill.wires = prefill.wires.filter((w) => !w.includes('mtp'));
   prefill.wires.push(['rms1', 'sp_ag'], ['sp_ag', 'qa'], ['oproj', 'sp_rs'], ['sp_rs', 'gate'], ['sfa', 'cp']);
+  prefill.nodes.find((n) => n.id === 'sp_ag').y = 210;
+  prefill.nodes.find((n) => n.id === 'sp_rs').y = 210;
 
   return {
     meta: { commit: 'vllm-ascend main · 2026-11-28 快照', build: '2026-11-28' },
@@ -150,14 +155,16 @@ window.DATA = (function () {
     ops: { decode, prefill },
     kv: {
       block_size: 32,
-      note: 'DeepSeek-V4 只允许 block_size ∈ {32,64,128} 且默认 32（A5 的 C8-MXFP 需 512）。DeepSeek-V4.1 的 cache 分三类：long_kv_cache（MLA，head 512，compress_ratio 决定 tokens_per_state）、indexer.k_cache（128 维 INT8 + FP16 scale，A5 走打包）、SWA cache（sliding window 128）。block_size 固定 128。',
+      block_size_note: 'DeepSeek-V4 只允许 32/64/128，默认 32；Ascend 通用 kernel 块是 128；A5 的 C8-MXFP 要求 512。',
+      docBytesPerToken: 890,
+      note: 'V4.1 用 8 个 index source 层（2/8/14/20/24/28/32/36）和 4 个 KV source 层（2/8/14/20）做跨层共享：其余层复用这些层的 long KV 与 indexer。官方文档给的全局 KV 足迹是 890 B/token（A5 打包后），下表是按代码逐张量给的单 state 大小。',
       tensors: [
-        { group: 'L.2–L.19 · long_kv_cache（compress_ratio=2）', tensor: 'layers.N.long_kv_cache', dtype: 'BF16', elems_per_token: 576, note: 'MLA 压缩 KV，compress_ratio 2 表示 2 个 token 共享 1 个 state。' },
-        { group: 'L.2–L.19 · indexer.k_cache', tensor: 'layers.N.indexer.k_cache', dtype: 'INT8', elems_per_token: 128, note: 'DSA 的 indexer key，另带 FP16 scale。' },
-        { group: 'L.20–L.39 · long_kv_cache（compress_ratio=1）', tensor: 'layers.N.long_kv_cache', dtype: 'BF16', elems_per_token: 576, note: '不压缩的 long KV。' },
-        { group: 'L.20–L.39 · indexer.k_cache', tensor: 'layers.N.indexer.k_cache', dtype: 'INT8', elems_per_token: 128, note: '同组 indexer key。' },
-        { group: 'SWA cache · window 128', tensor: 'layers.N.swa_cache', dtype: 'BF16', elems_per_token: 576, note: 'sliding window 128，命中窗口内不再读 long KV；A5 上是 MXFP8 + BF16 scale。' },
-        { group: 'MTP draft · 3 层 SWA', tensor: 'mtp.N.swa_cache', dtype: 'BF16', elems_per_token: 576, note: 'DSpark 3 个 draft 层各一份 SWA cache。' },
+        { group: 'long_kv_cache · KV source 层（2/8/14/20）', tensor: 'layers.N.long_kv_cache', dtype: 'BF16', elems_per_token: 512, note: '唯一 latent（num_kv_heads=1），每 compress_ratio 个 token 一个 state；compress_ratio=2 时每 token 摊一半。A5 打包成 FP4 + 每 16 值 BF16 scale。' },
+        { group: 'indexer.k_cache · index source 层（8 个）', tensor: 'layers.N.indexer.k_cache', dtype: 'INT8', elems_per_token: 128, note: '128 维 index K，另带 1 个 FP16 scale；A5 打包 MXFP4 + uint8 scale（scale_dim=4）。' },
+        { group: 'swa_cache · 每层', tensor: 'layers.N.swa_cache', dtype: 'BF16', elems_per_token: 512, note: 'sliding window 128，每 token 一行；它是环形窗口，不随上下文线性增长。A5 上是 MXFP8 + 每 32 值 BF16 scale。' },
+        { group: 'compressor.state_cache · ratio=2 的 KV source 层', tensor: 'compressor_state', dtype: 'FP32', elems_per_token: 0, note: '未配对 token 的 kv+gate 原始 K，每请求固定一个 ring block：[32, 2×512] FP32 = 128 KiB/请求（STATE_RING_ROWS=32）。', fixed: '128 KiB / 请求' },
+        { group: 'indexer.k_cache_folded · A5 candidate source', tensor: 'k_folded', dtype: 'UINT8', elems_per_token: 0, note: '8 个 index 行打包成 544 B/page-row，折合 68 B/token。', fixed: '68 B / token' },
+        { group: 'MTP draft · DSpark 3 层', tensor: 'mtp.N.swa_cache', dtype: 'BF16', elems_per_token: 512, note: '3 个 draft 层各一份 SWA cache。' },
       ],
     },
     pipe: {
